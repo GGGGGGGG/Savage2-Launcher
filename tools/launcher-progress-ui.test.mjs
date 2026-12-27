@@ -293,7 +293,21 @@ test("Tauri launcher updater and Beta game queue render truthful, responsive pro
         await page.waitForTimeout(1000);
         await game("downloading",3584,4096,false);
         await wait("87.5%");
-        await wait(/B\/s · ETA/);
+        await wait(/B\/s \(0\.0 Mbps\) · ETA/);
+        // Downloads also show megabits. The longest text must fit the button.
+        await game("downloading",0,3762449640);
+        await page.waitForTimeout(1100);
+        await game("downloading",160*mb,3762449640);
+        await wait(/1\d\d\.\d MB\/s \(\d{3,4} Mbps\) · ETA/);
+        await page.locator('a[href="/S2/nightly"]').first().press("Enter");
+        const download = page.getByRole("button",{name:/Mbps/}).first();
+        await download.waitFor();
+        for (const [width,height] of [[1000,575],[1250,700]]) {
+            await page.setViewportSize({width,height});
+            assert.ok(await download.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight));
+        }
+        if (process.env.S2_SPEED_SCREENSHOT) await page.screenshot({path:process.env.S2_SPEED_SCREENSHOT});
+        await download.click();
         await game("downloading",4096,4096,false);
         await wait("100%");
         await noEstimate();

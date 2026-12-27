@@ -623,8 +623,6 @@ impl S2AppProfile {
         total_size: u64,
         cancel_token: &CancelToken,
     ) -> Result<(), String> {
-        use futures_util::StreamExt;
-
         let _ = app.emit_all("progress_info", ProgressPayload {
             state: "downloading".into(), current: already_downloaded, total: total_size,
         });
@@ -645,36 +643,16 @@ impl S2AppProfile {
         let mut file = File::create(output_path)
             .map_err(|e| format!("Failed to create `{}`.\n{:?}", output_path.display(), e))?;
 
-        let declared_bytes = resp.content_length();
-        let mut stream = resp.bytes_stream();
-        let result = async {
-            let mut file_downloaded = 0u64;
-            let mut last = std::time::Instant::now();
-            let report = |bytes| {
-                let current = already_downloaded + bytes;
-                let _ = app.emit_all("progress_info", ProgressPayload {
-                    state: "downloading".into(),
-                    current,
-                    total: if current <= total_size { total_size } else { 0 },
-                });
-            };
-            while let Some(bytes) = crate::utils::download_read(Some(cancel_token), async {
-                stream.next().await.transpose()
-            }).await? {
-                use std::io::Write;
-                file.write_all(&bytes).map_err(|e| format!("Write error. {e}"))?;
-                file_downloaded += bytes.len() as u64;
-                if last.elapsed() >= std::time::Duration::from_millis(150) {
-                    report(file_downloaded);
-                    last = std::time::Instant::now();
-                }
-            }
-            if declared_bytes.is_some_and(|len| len != file_downloaded) {
-                return Err("The response ended before the file was downloaded.".into());
-            }
-            report(file_downloaded);
-            Ok(())
-        }.await;
+        let report = |bytes| {
+            let current = already_downloaded + bytes;
+            let _ = app.emit_all("progress_info", ProgressPayload {
+                state: "downloading".into(),
+                current,
+                total: if current <= total_size { total_size } else { 0 },
+            });
+        };
+        let result = crate::utils::save_body(client, resp, &mut file, Some(cancel_token), &report)
+            .await.map(report);
         drop(file);
         if result.is_err() {
             let _ = std::fs::remove_file(output_path);

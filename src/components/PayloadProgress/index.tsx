@@ -19,13 +19,19 @@ function formatBytes(bytes: number): string {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-/** Format a speed in bytes/sec into a readable string (e.g. "12.5 MB/s"). */
+/** Format a speed in bytes/sec into a readable string (e.g. "5.8 MB/s"). */
 function formatSpeed(bytesPerSec: number): string {
     if (bytesPerSec <= 0) return "—";
     if (bytesPerSec < 1024) return `${bytesPerSec.toFixed(0)} B/s`;
     if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
     if (bytesPerSec < 1024 * 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
     return `${(bytesPerSec / (1024 * 1024 * 1024)).toFixed(2)} GB/s`;
+}
+
+/** The same speed in megabits, as internet connections are sold (e.g. "5.8 MB/s (49 Mbps)"). */
+function formatDownloadSpeed(bytesPerSec: number): string {
+    const mbps = bytesPerSec * 8 / 1_000_000;
+    return `${formatSpeed(bytesPerSec)} (${mbps.toFixed(mbps < 9.95 ? 1 : 0)} Mbps)`;
 }
 
 function formatDuration(seconds: number): string {
@@ -120,7 +126,7 @@ const PayloadProgress: React.FC<Props> = ({ payload, defaultText, fullMode, side
         const eta = showRate && percent != null
             ? formatDuration(Math.ceil((payload.total - payload.current) / payload.speed)) : null;
         const detail = showRate && <span className={fullMode ? styles.download_speed : styles.rate}>
-            {staged && "≈ "}{formatSpeed(payload.speed)}{eta && " · " + t("transfer_eta", { time: eta })}
+            {staged ? "≈ " + formatSpeed(payload.speed) : formatDownloadSpeed(payload.speed)}{eta && " · " + t("transfer_eta", { time: eta })}
         </span>;
         const label = <>
             <span aria-live="polite">{state}</span>{!sidebar && !staged && timer}
