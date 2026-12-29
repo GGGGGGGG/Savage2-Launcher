@@ -593,7 +593,7 @@ impl S2AppProfile {
     }
 
     /// Stage beside the live file so replacement never needs a cross-drive copy.
-    fn stage_patch(target: &Path) -> Result<tempfile::TempPath, String> {
+    pub(super) fn stage_patch(target: &Path) -> Result<tempfile::TempPath, String> {
         let parent = target.parent().ok_or("Missing patch destination folder")?;
         fs::create_dir_all(parent)
             .and_then(|_| tempfile::NamedTempFile::new_in(parent))
@@ -601,7 +601,7 @@ impl S2AppProfile {
             .map_err(|e| enrich_io_error(&format!("Cannot stage update in {}.", parent.display()), &e))
     }
 
-    fn commit_patch(staged: tempfile::TempPath, target: &Path) -> Result<(), String> {
+    pub(super) fn commit_patch(staged: tempfile::TempPath, target: &Path) -> Result<(), String> {
         staged.persist(target)
             .map_err(|e| enrich_io_error(&format!("Failed to replace {}.", target.display()), &e.error))
     }
@@ -614,20 +614,15 @@ impl S2AppProfile {
     }
 
     /// Download a single file via streaming with cumulative progress reporting.
-    async fn download_file_with_progress(
-        app: &tauri::AppHandle,
+    pub(super) async fn download_file_with_progress(
         client: &reqwest::Client,
         url: &str,
         output_path: &Path,
-        already_downloaded: u64,
-        total_size: u64,
+        progress: &patch::Progress<'_>,
         cancel_token: &CancelToken,
     ) -> Result<(), String> {
         use futures_util::StreamExt;
 
-        let _ = app.emit_all("progress_info", ProgressPayload {
-            state: "downloading".into(), current: already_downloaded, total: total_size,
-        });
         let resp = crate::utils::download_read(Some(cancel_token), client.get(url).send()).await?;
 
         if !resp.status().is_success() {
@@ -649,30 +644,17 @@ impl S2AppProfile {
         let mut stream = resp.bytes_stream();
         let result = async {
             let mut file_downloaded = 0u64;
-            let mut last = std::time::Instant::now();
-            let report = |bytes| {
-                let current = already_downloaded + bytes;
-                let _ = app.emit_all("progress_info", ProgressPayload {
-                    state: "downloading".into(),
-                    current,
-                    total: if current <= total_size { total_size } else { 0 },
-                });
-            };
             while let Some(bytes) = crate::utils::download_read(Some(cancel_token), async {
                 stream.next().await.transpose()
             }).await? {
                 use std::io::Write;
                 file.write_all(&bytes).map_err(|e| format!("Write error. {e}"))?;
                 file_downloaded += bytes.len() as u64;
-                if last.elapsed() >= std::time::Duration::from_millis(150) {
-                    report(file_downloaded);
-                    last = std::time::Instant::now();
-                }
+                progress.add(bytes.len() as u64);
             }
             if declared_bytes.is_some_and(|len| len != file_downloaded) {
                 return Err("The response ended before the file was downloaded.".into());
             }
-            report(file_downloaded);
             Ok(())
         }.await;
         drop(file);
@@ -1027,72 +1009,17 @@ impl AppProfile for S2AppProfile {
             .map(|(base, _)| format!("{}/files/", base))
             .ok_or("Invalid manifest URL — cannot derive file base URL.")?;
 
-        let mut downloaded: u64 = 0;
-
-        let mut repaired: Vec<String> = Vec::new();
-        let mut skipped: Vec<String> = Vec::new();
-
-        for (rel_path, file_size) in &to_download {
-            if cancel_token.is_cancelled() {
-                return Err("CANCELLED".into());
-            }
-
-            let file_url = format!("{}{}", base_url, rel_path.replace('\\', "/"));
-            let target_path = inventory::file(&game_folder, rel_path)?;
-            let temp_file = Self::stage_patch(&target_path)?;
-            #[cfg(windows)]
-            if let Some(parent) = target_path.parent() { check_space(parent, *file_size)?; }
-
-            // Download with streaming progress — skip gracefully if the file
-            // is listed in the manifest but missing/inaccessible on the server.
-            let download_result = Self::download_file_with_progress(
-                app,
-                &client,
-                &file_url,
-                &temp_file,
-                downloaded,
-                total_download_size,
-                cancel_token,
-            ).await;
-
-            match download_result {
-                Ok(()) => {}
-                Err(e) if e == "CANCELLED" => return Err(e),
-                Err(e) if !pinned && e.starts_with("FILE_UNAVAILABLE:") => {
-                    eprintln!("[patch_update] Skipping `{}` — file not available on server ({})",
-                        rel_path, e);
-                    skipped.push(rel_path.clone());
-                    downloaded += file_size;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-
-            // Verify the hash of the downloaded file
-            let actual_hash = Self::sha256_file(&temp_file)?;
-            let expected_hash = &manifest.files[rel_path].sha256;
-            if &actual_hash != expected_hash {
-                let _ = std::fs::remove_file(&temp_file);
-                if pinned {
-                    return Err(format!("Snapshot file failed SHA-256 verification: {}", rel_path));
-                }
-                // Hash mismatch — the server copy may be stale/corrupt.
-                // Skip rather than aborting the entire update.
-                eprintln!(
-                    "[patch_update] Hash mismatch for `{}` (expected {}, got {}). Skipping.",
-                    rel_path, expected_hash, actual_hash
-                );
-                skipped.push(rel_path.clone());
-                downloaded += file_size;
-                continue;
-            }
-
-            if cancel_token.is_cancelled() { return Err("CANCELLED".into()); }
-            Self::commit_patch(temp_file, &target_path)?;
-
-            repaired.push(rel_path.clone());
-            downloaded += file_size;
-        }
+        let report = |current| {
+            let _ = app.emit_all("progress_info", ProgressPayload {
+                state: "downloading".into(),
+                current,
+                total: if current <= total_download_size { total_download_size } else { 0 },
+            });
+        };
+        let PatchResult { repaired, skipped } = patch::Patch {
+            client: &client, game_folder: &game_folder, base_url: &base_url,
+            manifest: &manifest, pinned, cancel: cancel_token,
+        }.download(to_download, &patch::Progress::new(&report)).await?;
 
         if !skipped.is_empty() {
             eprintln!(
